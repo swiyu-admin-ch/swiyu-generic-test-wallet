@@ -12,6 +12,11 @@ import {
 export const ES256 = "ES256";
 export const ED25519 = "Ed25519";
 
+export function isSigningAlgorithmList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0
+    && value.every(alg => typeof alg === "string" && alg.trim().length > 0);
+}
+
 @Injectable({
   providedIn: "root",
 })

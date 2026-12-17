@@ -10,7 +10,7 @@ import { TrustService } from '@app/services/trust-service';
 import { DpopKeyPair, VcKeyStoreService } from '@app/services/vc-key-store.service';
 import { VcStoreService } from '@app/services/vc-store.service';
 import { WalletService } from '@app/services/wallet-service';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { decodeProtectedHeader, exportJWK, generateKeyPair, jwtVerify, SignJWT } from 'jose';
 import { of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CredentialIssuance } from './credential-issuance';
@@ -181,10 +181,13 @@ describe('Credential issuance', () => {
     issuance.onClear();
   });
 
-  async function issueBatch(credentials: string[], advertisedAlgorithms?: unknown) {
+  function startIssuance(
+    numberOfProofs: number, proofAlgorithms: unknown, advertisedAlgorithms?: unknown,
+    requestEncryption?: object,
+  ) {
     localStorage.setItem('wallet_options', JSON.stringify({
       useSignedMetadata: false, useDPoP: false, payloadEncryptionPreference: false,
-      numberOfProofs: credentials.length,
+      numberOfProofs,
     }));
     vi.spyOn(TestBed.inject(TrustService), 'getIssuanceTrustStatements')
       .mockReturnValue(of({ ncTLS: null, piTLS: null }));
@@ -192,12 +195,17 @@ describe('Credential issuance', () => {
     fixture.componentInstance.onResolve(deeplink);
     httpTesting.expectOne(`${issuer}/.well-known/openid-credential-issuer`).flush({
       credential_issuer: issuer, credential_endpoint: credentialUrl, nonce_endpoint: nonceUrl,
+      credential_request_encryption: requestEncryption,
       credential_configurations_supported: {
-        other: { format: 'dc+sd-jwt', credential_signing_alg_values_supported: [ES256, ED25519] },
+        other: {
+          format: 'dc+sd-jwt',
+          credential_signing_alg_values_supported: [ES256, ED25519],
+          proof_types_supported: { jwt: { proof_signing_alg_values_supported: [ES256] } },
+        },
         [configId]: {
           format: 'dc+sd-jwt',
           credential_signing_alg_values_supported: advertisedAlgorithms,
-          proof_types_supported: { jwt: { proof_signing_alg_values_supported: [ES256] } },
+          proof_types_supported: { jwt: { proof_signing_alg_values_supported: proofAlgorithms } },
         },
       },
     });
@@ -205,10 +213,86 @@ describe('Credential issuance', () => {
     httpTesting.expectOne(nonceUrl).flush({ c_nonce: 'initial-nonce' });
     httpTesting.expectOne(tokenUrl).flush({ access_token: 'access-token', token_type: 'Bearer' });
     httpTesting.expectOne(nonceUrl).flush({ c_nonce: 'proof-nonce' });
+    return fixture;
+  }
+
+  async function issueBatch(credentials: string[], advertisedAlgorithms?: unknown) {
+    const fixture = startIssuance(credentials.length, [ES256], advertisedAlgorithms);
     const request = await vi.waitFor(() => httpTesting.expectOne(credentialUrl));
     request.flush({ credentials: credentials.map(credential => ({ credential })) });
     return fixture;
   }
+
+  it('signs every proof with the supported P-256 algorithm even when it is listed second', async () => {
+    vi.stubGlobal('Uint8Array', new TextEncoder().encode('').constructor);
+    const issuance = startIssuance(2, [ED25519, ES256], [ED25519]).componentInstance;
+    const request = await vi.waitFor(() => httpTesting.expectOne(credentialUrl));
+    const proofs = request.request.body.proofs.jwt;
+    expect(proofs).toHaveLength(2);
+    for (const proof of proofs) {
+      const { jwk } = decodeProtectedHeader(proof);
+      const { protectedHeader } = await jwtVerify(proof, jwk!, { algorithms: [ES256], audience: issuer });
+      expect(protectedHeader.alg).toBe(ES256);
+    }
+    expect(issuance.proofAlgorithmChecks().map(check => check.valid)).toEqual([true, true]);
+    issuance.onClear();
+    expect(issuance.proofAlgorithmChecks()).toEqual([]);
+  });
+
+  it.each([
+    { algorithms: [ED25519] },
+    { algorithms: ['es256'] },
+    { algorithms: undefined },
+    { algorithms: [] },
+    { algorithms: ES256 },
+    { algorithms: [ES256, null] },
+  ])('reports incompatible proof algorithms ($algorithms) before sending the request', async ({ algorithms }) => {
+    const fixture = startIssuance(1, algorithms, [ES256]);
+    const issuance = fixture.componentInstance;
+    await vi.waitFor(() => expect(issuance.credentialError()).toBeDefined());
+    expect(issuance.nonceError()).toBeUndefined();
+    httpTesting.expectNone(credentialUrl);
+    fixture.detectChanges();
+    const panel = fixture.nativeElement.querySelector('[panelTitle="Resolving credential"]');
+    expect(panel.querySelector('.error-message-panel')?.textContent).toContain('proof_signing_alg_values_supported');
+    issuance.onClear();
+  });
+
+  it('does not take proof algorithms from a different configuration when the requested one is missing', async () => {
+    const other = {
+      format: 'dc+sd-jwt',
+      proof_types_supported: { jwt: { proof_signing_alg_values_supported: [ES256] } },
+    };
+    await expect(TestBed.inject(WalletService).buildRequestCredential(
+      { credential_issuer: issuer, credential_configurations_supported: { other } },
+      { c_nonce: 'proof-nonce' }, configId,
+    )).rejects.toThrow(`Missing credential configuration ${configId}`);
+  });
+
+  it('flags only the unadvertised proof in an encrypted request', async () => {
+    vi.stubGlobal('Uint8Array', new TextEncoder().encode('').constructor);
+    const signer = await generateKeyPair(ED25519);
+    const publicJwk = await exportJWK(signer.publicKey);
+    const sign = WalletService.prototype.buildHolderBindingWithKey;
+    vi.spyOn(WalletService.prototype, 'buildHolderBindingWithKey')
+      .mockImplementationOnce(sign)
+      .mockImplementationOnce((now, audience, nonce) =>
+        sign(now, audience, nonce, ED25519, signer.privateKey, publicJwk));
+    const encryptionKey = await generateKeyPair('ECDH-ES');
+    const fixture = startIssuance(2, [ES256], [ED25519], {
+      encryption_required: true,
+      jwks: { keys: [{ ...await exportJWK(encryptionKey.publicKey), alg: 'ECDH-ES' }] },
+      enc_values_supported: ['A128GCM'], zip_values_supported: ['DEF'],
+    });
+    const request = await vi.waitFor(() => httpTesting.expectOne(credentialUrl));
+    expect(request.request.body.split('.')).toHaveLength(5);
+    fixture.detectChanges();
+    const panel = fixture.nativeElement.querySelector('[panelTitle="Resolving credential"]');
+    expect(panel.querySelectorAll('.icon--invalid')).toHaveLength(1);
+    expect(panel.querySelector('.error-message-panel')?.textContent)
+      .toBe(`Proof 2 — ${ED25519} is not in proof_signing_alg_values_supported [${ES256}]`);
+    fixture.componentInstance.onClear();
+  });
 
   it.each([
     { advertised: [ES256], expected: [true, false] },

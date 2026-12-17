@@ -45,9 +45,9 @@ import {
 import { DataViewerComponent } from "@app/components/data-viewer/data-viewer.component";
 import { OIDVCIService } from "@app/services/oidvci-service";
 import { CredentialOffer } from "@app/models/credential-offer";
-import { CryptoService, ED25519, ES256 } from "@app/services/crypto-service";
+import { CryptoService, ED25519, ES256, isSigningAlgorithmList } from "@app/services/crypto-service";
 import { ErrorFormatterService } from "@app/services/error-formatter-service";
-import { WalletService } from "@app/services/wallet-service";
+import { checkProofAlgorithm, WalletService } from "@app/services/wallet-service";
 import { ApiService } from "@app/services/api-service";
 import { RegistryService } from "@app/services/registryService";
 import {
@@ -240,6 +240,9 @@ export class CredentialIssuance {
   credentialConfigurationsSupported: WritableSignal<
     Record<string, CredentialConfiguration> | undefined
   > = signal(undefined);
+  readonly isSigningAlgorithmList = isSigningAlgorithmList;
+  readonly supportsWalletProof = (algorithms: unknown) => checkProofAlgorithm(algorithms, ES256).valid;
+  readonly proofAlgorithmChecks = signal<SignatureResult[]>([]);
 
   idTS: WritableSignal<Record<string, CredentialConfiguration> | undefined> =
     signal(undefined);
@@ -278,14 +281,14 @@ export class CredentialIssuance {
         : { valid: false, error: `${alg} is not in credential_signing_alg_values_supported [${advertised.join(", ")}]` };
     });
   });
-  credentialSignatureError = computed(() =>
-    this.credentialSignatures()
-      .flatMap((result, index) => {
-        const error = result.error ?? this.credentialAlgorithmChecks()[index]?.error;
-        return error ? [`VC ${index + 1} — ${error}`] : [];
-      })
-      .join("\n") || undefined,
-  );
+  credentialSignatureError = computed(() => [
+    ...this.proofAlgorithmChecks().flatMap((check, index) =>
+      check.error ? [`Proof ${index + 1} — ${check.error}`] : []),
+    ...this.credentialSignatures().flatMap((result, index) => {
+      const error = result.error ?? this.credentialAlgorithmChecks()[index]?.error;
+      return error ? [`VC ${index + 1} — ${error}`] : [];
+    }),
+  ].join("\n") || undefined);
   credentialError = signal<Record<string, any> | string | undefined>(undefined);
 
   oAuthToken: WritableSignal<OAuthToken | undefined> = signal(undefined);
@@ -564,9 +567,13 @@ export class CredentialIssuance {
             this.walletService.getOptions().payloadEncryptionPreference,
           );
         }),
+        tap(() => {
+          const proofs = this.walletService.getGeneratedProofKeyPairs();
+          this.proofAlgorithmChecks.set(proofs.map(proof => proof.algorithmCheck));
+        }),
         catchError((error) => {
           console.error(error);
-          this.nonceError.set(this.errorFormatter.format(error));
+          this.credentialError.set(this.errorFormatter.format(error));
           return EMPTY;
         }),
         switchMap((payload: any) => {
@@ -755,11 +762,6 @@ export class CredentialIssuance {
     ).subscribe((result) => signature.set(result));
   }
 
-  isSigningAlgorithmList(value: unknown): value is string[] {
-    return Array.isArray(value) && value.length > 0
-      && value.every(alg => typeof alg === "string" && alg.trim().length > 0);
-  }
-
   private checkCredentialSignatures(response: CredentialEndpointResponse): Observable<DidEntry> {
     if (!response.credentials?.length) {
       throw new Error("Credential is missing");
@@ -858,6 +860,7 @@ export class CredentialIssuance {
     this.issuerMetadataSignature.set(undefined);
     this.issuerMetadataError.set(undefined);
     this.credentialConfigurationsSupported.set(undefined);
+    this.proofAlgorithmChecks.set([]);
     this.openIdConfigurationResponse.set(undefined);
     this.openIdConfiguration.set(undefined);
     this.openIdConfigurationSignature.set(undefined);
