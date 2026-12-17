@@ -67,6 +67,7 @@ import { DidResponse } from "@app/models/did-response";
 interface SignatureResult {
   valid: boolean;
   error?: string;
+  alg?: string;
 }
 
 type DidEntry = RegistryEntry[] | DidResponse;
@@ -259,9 +260,30 @@ export class CredentialIssuance {
   credential: WritableSignal<CredentialEndpointResponse | undefined> =
     signal(undefined);
   credentialSignatures = signal<SignatureResult[]>([]);
+  credentialAlgorithmChecks = computed(() => {
+    const configId = this.credentialOffer()?.credential_configuration_ids[0];
+    const config = configId ? this.credentialConfigurationsSupported()?.[configId] : undefined;
+    const advertised = config?.credential_signing_alg_values_supported;
+    return this.credentialSignatures().map(({ alg }) => {
+      if (!alg) return undefined;
+      if (!config) {
+        return { valid: false, error: `Missing credential configuration ${configId}` };
+      }
+      if (advertised === undefined) return undefined;
+      if (!this.isSigningAlgorithmList(advertised)) {
+        return { valid: false, error: "credential_signing_alg_values_supported must be a non-empty list of strings" };
+      }
+      return advertised.includes(alg)
+        ? { valid: true }
+        : { valid: false, error: `${alg} is not in credential_signing_alg_values_supported [${advertised.join(", ")}]` };
+    });
+  });
   credentialSignatureError = computed(() =>
     this.credentialSignatures()
-      .flatMap((result, index) => result.error ? [`VC ${index + 1} — ${result.error}`] : [])
+      .flatMap((result, index) => {
+        const error = result.error ?? this.credentialAlgorithmChecks()[index]?.error;
+        return error ? [`VC ${index + 1} — ${error}`] : [];
+      })
       .join("\n") || undefined,
   );
   credentialError = signal<Record<string, any> | string | undefined>(undefined);
@@ -733,6 +755,11 @@ export class CredentialIssuance {
     ).subscribe((result) => signature.set(result));
   }
 
+  isSigningAlgorithmList(value: unknown): value is string[] {
+    return Array.isArray(value) && value.length > 0
+      && value.every(alg => typeof alg === "string" && alg.trim().length > 0);
+  }
+
   private checkCredentialSignatures(response: CredentialEndpointResponse): Observable<DidEntry> {
     if (!response.credentials?.length) {
       throw new Error("Credential is missing");
@@ -741,9 +768,9 @@ export class CredentialIssuance {
     const [first, ...others] = response.credentials.map((item, index) => {
       const jwt = typeof item?.credential === "string" ? item.credential.split("~", 1)[0] : "";
       return this.verifySignature(jwt, "credential", registries).pipe(
-        tap(({ valid, error }) => this.credentialSignatures.update((results) => {
+        tap(({ valid, error, alg }) => this.credentialSignatures.update((results) => {
           const updated = results.slice();
-          updated[index] = { valid, error };
+          updated[index] = { valid, error, alg };
           return updated;
         })),
       );
@@ -802,8 +829,8 @@ export class CredentialIssuance {
           return { entry, valid: false, error: `${title} signing key not found` };
         }
         try {
-          await compactVerify(jwt, key);
-          return { entry, valid: true };
+          const { protectedHeader } = await compactVerify(jwt, key);
+          return { entry, valid: true, alg: protectedHeader.alg };
         } catch {
           return { entry, valid: false, error: `Invalid ${source} signature` };
         }

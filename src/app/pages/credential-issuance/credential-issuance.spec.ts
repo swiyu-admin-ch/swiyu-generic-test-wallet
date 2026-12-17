@@ -181,7 +181,7 @@ describe('Credential issuance', () => {
     issuance.onClear();
   });
 
-  async function issueBatch(credentials: string[]) {
+  async function issueBatch(credentials: string[], advertisedAlgorithms?: unknown) {
     localStorage.setItem('wallet_options', JSON.stringify({
       useSignedMetadata: false, useDPoP: false, payloadEncryptionPreference: false,
       numberOfProofs: credentials.length,
@@ -193,8 +193,10 @@ describe('Credential issuance', () => {
     httpTesting.expectOne(`${issuer}/.well-known/openid-credential-issuer`).flush({
       credential_issuer: issuer, credential_endpoint: credentialUrl, nonce_endpoint: nonceUrl,
       credential_configurations_supported: {
+        other: { format: 'dc+sd-jwt', credential_signing_alg_values_supported: [ES256, ED25519] },
         [configId]: {
           format: 'dc+sd-jwt',
+          credential_signing_alg_values_supported: advertisedAlgorithms,
           proof_types_supported: { jwt: { proof_signing_alg_values_supported: [ES256] } },
         },
       },
@@ -207,6 +209,52 @@ describe('Credential issuance', () => {
     request.flush({ credentials: credentials.map(credential => ({ credential })) });
     return fixture;
   }
+
+  it.each([
+    { advertised: [ES256], expected: [true, false] },
+    { advertised: [ED25519], expected: [false, true] },
+    { advertised: [ED25519, ES256], expected: [true, true] },
+    { advertised: ['es256'], expected: [false, false] },
+    { advertised: undefined, expected: [undefined, undefined] },
+    { advertised: [], expected: [false, false] },
+    { advertised: ES256, expected: [false, false] },
+    { advertised: [ES256, null], expected: [false, false] },
+  ])('checks both valid VC signatures against the requested configuration ($advertised)', async ({ advertised, expected }) => {
+    vi.stubGlobal('Uint8Array', new TextEncoder().encode('').constructor);
+    const statusUrl = `${issuer}/status`;
+    const credentials = await Promise.all([ES256, ED25519].map(async alg => {
+      const signer = await generateKeyPair(alg);
+      const kid = `${issuerDid}#${alg}`;
+      const jwt = await new SignJWT({ iss: issuerDid, vct: configId, status: { status_list: { uri: statusUrl } } })
+        .setProtectedHeader({ alg, kid }).sign(signer.privateKey);
+      return { jwt, method: { id: kid, publicKeyJwk: await exportJWK(signer.publicKey) } };
+    }));
+    const fixture = await issueBatch(credentials.map(({ jwt }) => `${jwt}~`), advertised);
+    const issuance = fixture.componentInstance;
+    const registry = await vi.waitFor(() => httpTesting.expectOne(registryUrl));
+    registry.flush({ state: { id: issuerDid, verificationMethod: credentials.map(({ method }) => method) } });
+    await vi.waitFor(() => httpTesting.expectOne(statusUrl));
+    await vi.waitFor(() => expect(issuance.credentialSignatures().map(s => s.valid)).toEqual([true, true]));
+    expect(issuance.credentialAlgorithmChecks().map(check => check?.valid)).toEqual(expected);
+
+    fixture.detectChanges();
+    const panel = fixture.nativeElement.querySelector('[panelTitle="Resolving credential"]');
+    const errorCount = expected.filter(value => value === false).length;
+    expect(panel.querySelectorAll('.icon--invalid')).toHaveLength(errorCount);
+    expect(panel.querySelectorAll('.icon--pending')).toHaveLength(advertised === undefined ? 2 : 0);
+    if (errorCount === 1) {
+      const index = expected.findIndex(value => value === false);
+      const alg = [ES256, ED25519][index];
+      expect(panel.querySelector('.error-message-panel')?.textContent)
+        .toBe(`VC ${index + 1} — ${alg} is not in credential_signing_alg_values_supported [${advertised}]`);
+    } else if (errorCount > 1) {
+      expect(issuance.credentialSignatureError()).toContain('credential_signing_alg_values_supported');
+    } else {
+      expect(issuance.credentialSignatureError()).toBeUndefined();
+    }
+    issuance.onClear();
+    expect(issuance.credentialAlgorithmChecks()).toEqual([]);
+  });
 
   it.each([
     { second: 'valid', error: undefined },
