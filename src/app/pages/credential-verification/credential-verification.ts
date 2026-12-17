@@ -33,7 +33,7 @@ import {
 import { JwtPayload, RegistryEntry } from "@app/models/api-response";
 import { DataViewerComponent } from "@app/components/data-viewer/data-viewer.component";
 import { OIDVPService } from "@services/oidvp-service";
-import { CryptoService, ED25519, ES256 } from "@services/crypto-service";
+import { CryptoService, ED25519, ES256, isSigningAlgorithmList } from "@services/crypto-service";
 import { ErrorFormatterService } from "@services/error-formatter-service";
 import {
   StatementType,
@@ -152,6 +152,45 @@ export class CredentialVerification implements OnInit {
   token: WritableSignal<
     { token?: string; error?: Record<string, any> | string } | undefined
   > = signal(undefined);
+
+  readonly presentationAlgorithmChecks = computed(() => {
+    const token = this.token()?.token;
+    const format = this.dcql()?.query?.credentials?.[0]?.format;
+    if (!token || format !== "dc+sd-jwt") return [];
+
+    const metadata = this.requestObject()?.parsed?.client_metadata?.vp_formats_supported?.[format];
+    const parts = token.split("~");
+    const signatures = [
+      { name: "SD-JWT", field: "sd-jwt_alg_values", jwt: parts[0] },
+      { name: "KB-JWT", field: "kb-jwt_alg_values", jwt: parts.at(-1)! },
+    ] as const;
+
+    return signatures.map(({ name, field, jwt }) => {
+      let alg;
+      try {
+        alg = decodeProtectedHeader(jwt).alg;
+      } catch {
+        return { text: `${name} header is valid`, valid: false, error: `Invalid ${name} header` };
+      }
+      if (typeof alg !== "string" || !alg.trim() || alg === "none") {
+        return { text: `${name} has a signing algorithm`, valid: false, error: `Missing or invalid ${name} alg` };
+      }
+      const advertised = metadata?.[field];
+      if (advertised === undefined) {
+        return { text: `${name} (${alg}) — no signing algorithms advertised`, valid: undefined };
+      }
+      const text = `${name} signing algorithm (${alg}) advertised by verifier`;
+      if (!isSigningAlgorithmList(advertised)) {
+        return { text, valid: false, error: `${field} must be a non-empty list of strings` };
+      }
+      return advertised.includes(alg)
+        ? { text, valid: true }
+        : { text, valid: false, error: `${alg} is not in ${field} [${advertised.join(", ")}]` };
+    });
+  });
+
+  readonly presentationAlgorithmError = computed(() => this.presentationAlgorithmChecks()
+    .map(check => check.error).filter(Boolean).join("\n") || undefined);
 
   verification: WritableSignal<
     | {
