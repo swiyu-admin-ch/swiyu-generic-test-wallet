@@ -9,6 +9,9 @@ import {
   jwtVerify,
 } from "jose";
 
+export const ES256 = "ES256";
+export const ED25519 = "Ed25519";
+
 @Injectable({
   providedIn: "root",
 })
@@ -111,6 +114,6 @@ export class CryptoService {
   }
 
   async getCryptoKeyFromJwk(jwk: any): Promise<CryptoKey | Uint8Array> {
-    return await importJWK(jwk, "ES256");
+    return importJWK(jwk, jwk.crv === ED25519 ? ED25519 : ES256);
   }
 }

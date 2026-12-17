@@ -19,17 +19,16 @@ import { CryptoService } from "@app/services/crypto-service";
 export class RegistryService {
   private cryptoService = inject(CryptoService);
 
+  getDidDocument(entry: RegistryEntry[] | DidResponse): DidResponse["state"] {
+    return Array.isArray(entry)
+      ? (entry[3] as { value: DidResponse["state"] }).value
+      : entry.state;
+  }
+
   public getCryptoKeysFromRegistryEntry(
     entry: RegistryEntry[] | DidResponse,
   ): Observable<Promise<CryptoKey>> {
-    let verificationMethods: VerificationMethod[];
-    if (entry instanceof Array) {
-      verificationMethods =
-        ((entry[3] as any).value.verificationMethod as VerificationMethod[]) ||
-        [];
-    } else {
-      verificationMethods = (entry as DidResponse).state.verificationMethod;
-    }
+    const verificationMethods = this.getDidDocument(entry).verificationMethod ?? [];
 
     return from(
       verificationMethods.map(
