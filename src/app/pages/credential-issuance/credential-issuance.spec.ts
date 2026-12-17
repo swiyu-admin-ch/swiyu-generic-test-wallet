@@ -6,9 +6,12 @@ import {
 import { TestBed } from '@angular/core/testing';
 import { ED25519, ES256 } from '@app/services/crypto-service';
 import { DpopService } from '@app/services/dpop-service';
+import { TrustService } from '@app/services/trust-service';
 import { DpopKeyPair, VcKeyStoreService } from '@app/services/vc-key-store.service';
+import { VcStoreService } from '@app/services/vc-store.service';
 import { WalletService } from '@app/services/wallet-service';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CredentialIssuance } from './credential-issuance';
 
@@ -176,6 +179,122 @@ describe('Credential issuance', () => {
     await vi.waitFor(() => expect(issuance.openIdConfigurationSignature()?.valid).toBe(true));
     expect(issuance.issuerMetadataSignature()?.valid).toBe(false);
     issuance.onClear();
+  });
+
+  async function issueBatch(credentials: string[]) {
+    localStorage.setItem('wallet_options', JSON.stringify({
+      useSignedMetadata: false, useDPoP: false, payloadEncryptionPreference: false,
+      numberOfProofs: credentials.length,
+    }));
+    vi.spyOn(TestBed.inject(TrustService), 'getIssuanceTrustStatements')
+      .mockReturnValue(of({ ncTLS: null, piTLS: null }));
+    const fixture = TestBed.createComponent(CredentialIssuance);
+    fixture.componentInstance.onResolve(deeplink);
+    httpTesting.expectOne(`${issuer}/.well-known/openid-credential-issuer`).flush({
+      credential_issuer: issuer, credential_endpoint: credentialUrl, nonce_endpoint: nonceUrl,
+      credential_configurations_supported: {
+        [configId]: {
+          format: 'dc+sd-jwt',
+          proof_types_supported: { jwt: { proof_signing_alg_values_supported: [ES256] } },
+        },
+      },
+    });
+    httpTesting.expectOne(`${issuer}/.well-known/openid-configuration`).flush({ token_endpoint: tokenUrl });
+    httpTesting.expectOne(nonceUrl).flush({ c_nonce: 'initial-nonce' });
+    httpTesting.expectOne(tokenUrl).flush({ access_token: 'access-token', token_type: 'Bearer' });
+    httpTesting.expectOne(nonceUrl).flush({ c_nonce: 'proof-nonce' });
+    const request = await vi.waitFor(() => httpTesting.expectOne(credentialUrl));
+    request.flush({ credentials: credentials.map(credential => ({ credential })) });
+    return fixture;
+  }
+
+  it.each([
+    { second: 'valid', error: undefined },
+    { second: 'wrong key', error: 'Invalid credential signature' },
+    { second: 'unknown kid', error: 'Credential signing key not found' },
+    { second: 'malformed', error: 'Invalid credential JWT header' },
+  ])('checks each VC in order when the second credential is $second', async ({ second, error }) => {
+    vi.stubGlobal('Uint8Array', new TextEncoder().encode('').constructor);
+    const ec = await generateKeyPair(ES256);
+    const ed = await generateKeyPair(ED25519);
+    const edKid = `${issuerDid}#ed`;
+    const statusUrl = `${issuer}/status`;
+    const claims = { iss: issuerDid, vct: configId, status: { status_list: { uri: statusUrl } } };
+    const signEc = (id: string) => new SignJWT(claims)
+      .setProtectedHeader({ alg: ES256, kid: signingKid }).setJti(id).sign(ec.privateKey);
+    const next = await new SignJWT(claims)
+      .setProtectedHeader({ alg: ED25519, kid: second === 'unknown kid' ? `${issuerDid}#unknown` : edKid })
+      .sign(second === 'wrong key' ? (await generateKeyPair(ED25519)).privateKey : ed.privateKey);
+    const credentials = [
+      `${await signEc('first')}~`,
+      second === 'malformed' ? 'invalid~' : `${next}~`,
+      `${await signEc('third')}~`,
+    ];
+    const fixture = await issueBatch(credentials);
+    const issuance = fixture.componentInstance;
+    const registry = await vi.waitFor(() => httpTesting.expectOne(registryUrl));
+    registry.flush({
+      state: {
+        id: issuerDid,
+        verificationMethod: [
+          { id: signingKid, publicKeyJwk: await exportJWK(ec.publicKey) },
+          { id: edKid, publicKeyJwk: await exportJWK(ed.publicKey) },
+        ],
+      },
+    });
+    await vi.waitFor(() => httpTesting.expectOne(statusUrl));
+    expect(issuance.checkIfKeyPresent()).toBe(true);
+    await vi.waitFor(() =>
+      expect(issuance.credentialSignatures().map(result => result.valid)).toEqual([true, !error, true]));
+    const store = TestBed.inject(VcStoreService);
+    await vi.waitFor(() => expect(store.getAllVcs().map(vc => vc.credential)).toEqual(credentials));
+    fixture.detectChanges();
+    const panel = fixture.nativeElement.querySelector('[panelTitle="Resolving credential"]');
+    expect(panel.querySelector('.error-message-panel')?.textContent).toBe(error && `VC 2 — ${error}`);
+    issuance.onClear();
+    expect(issuance.credentialSignatures()).toEqual([]);
+  });
+
+  it('checks the other VCs even if the first JWT is malformed and one DID is unavailable', async () => {
+    vi.stubGlobal('Uint8Array', new TextEncoder().encode('').constructor);
+    const signer = await generateKeyPair(ED25519);
+    const sign = (kid: string) => new SignJWT({ vct: configId })
+      .setProtectedHeader({ alg: ED25519, kid }).sign(signer.privateKey);
+    const fixture = await issueBatch([
+      'invalid~',
+      `${await sign(signingKid)}~`,
+      `${await sign('did:webvh:test:registry.example:other#key')}~`,
+    ]);
+    const registry = await vi.waitFor(() => httpTesting.expectOne(registryUrl));
+    httpTesting.expectOne('https://registry.example/other/did.jsonl')
+      .flush('', { status: 404, statusText: 'Not Found' });
+    const publicKeyJwk = await exportJWK(signer.publicKey);
+    registry.flush([0, 0, 0, { value: { id: issuerDid, verificationMethod: [{ id: signingKid, publicKeyJwk }] } }]);
+    const issuance = fixture.componentInstance;
+    await vi.waitFor(() => expect(issuance.credentialSignatures().map(s => s.valid)).toEqual([false, true, false]));
+    expect(issuance.credentialSignatureError()).toContain('VC 1 — Invalid credential JWT header');
+    expect(issuance.credentialSignatureError()).toContain('VC 3 — Could not resolve');
+    issuance.onClear();
+  });
+
+  it('does not wait for another DID before checking the first VC and cancels pending checks on reset', async () => {
+    vi.stubGlobal('Uint8Array', new TextEncoder().encode('').constructor);
+    const signer = await generateKeyPair(ES256);
+    const statusUrl = `${issuer}/status`;
+    const sign = (kid: string) => new SignJWT({ iss: issuerDid, status: { status_list: { uri: statusUrl } } })
+      .setProtectedHeader({ alg: ES256, kid }).sign(signer.privateKey);
+    const fixture = await issueBatch([
+      `${await sign(signingKid)}~`,
+      `${await sign('did:webvh:test:registry.example:slow#key')}~`,
+    ]);
+    const registry = await vi.waitFor(() => httpTesting.expectOne(registryUrl));
+    const pending = httpTesting.expectOne('https://registry.example/slow/did.jsonl');
+    const publicKeyJwk = await exportJWK(signer.publicKey);
+    registry.flush({ state: { id: issuerDid, verificationMethod: [{ id: signingKid, publicKeyJwk }] } });
+    await vi.waitFor(() => httpTesting.expectOne(statusUrl));
+    expect(fixture.componentInstance.credentialSignatures()[0].valid).toBe(true);
+    fixture.componentInstance.onClear();
+    expect(pending.cancelled).toBe(true);
   });
 
   it.each([
