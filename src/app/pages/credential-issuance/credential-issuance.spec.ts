@@ -4,14 +4,19 @@ import {
   provideHttpClientTesting,
 } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
+import { ED25519, ES256 } from '@app/services/crypto-service';
 import { DpopService } from '@app/services/dpop-service';
 import { DpopKeyPair, VcKeyStoreService } from '@app/services/vc-key-store.service';
 import { WalletService } from '@app/services/wallet-service';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CredentialIssuance } from './credential-issuance';
 
-describe('Credential issuance DPoP settings', () => {
+describe('Credential issuance', () => {
   const issuer = 'https://issuer.example';
+  const issuerDid = 'did:webvh:test:registry.example:issuer';
+  const signingKid = `${issuerDid}#signing`;
+  const registryUrl = 'https://registry.example/issuer/did.jsonl';
   const nonceUrl = `${issuer}/nonce`;
   const tokenUrl = `${issuer}/token`;
   const credentialUrl = `${issuer}/credential`;
@@ -41,6 +46,78 @@ describe('Credential issuance DPoP settings', () => {
     httpTesting.verify();
     localStorage.removeItem('wallet_options');
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  async function resolveSignedMetadata(alg: string, kid?: string) {
+    vi.stubGlobal('Uint8Array', new TextEncoder().encode('').constructor);
+    const signer = await generateKeyPair(alg);
+    const jwt = await new SignJWT({ credential_issuer: issuer, sub: issuer, iss: 'https://other.example' })
+      .setProtectedHeader({ typ: 'openidvci-issuer-metadata+jwt', alg, kid })
+      .setIssuedAt()
+      .sign(signer.privateKey);
+    const fixture = TestBed.createComponent(CredentialIssuance);
+    const issuance = fixture.componentInstance;
+    issuance.onResolve(deeplink);
+    const metadata = httpTesting.expectOne(`${issuer}/.well-known/openid-credential-issuer`);
+    expect(metadata.request.headers.get('Accept')).toBe('application/jwt');
+    metadata.flush(jwt);
+    // Issuance must continue even while the signature check is pending.
+    httpTesting.expectOne(`${issuer}/.well-known/openid-configuration`);
+    return { fixture, issuance, publicKeyJwk: await exportJWK(signer.publicKey) };
+  }
+
+  it.each([
+    { alg: ES256, kid: signingKid, error: undefined },
+    { alg: ED25519, kid: signingKid, error: undefined },
+    { alg: ES256, kid: `${issuerDid}#other`, error: 'Invalid issuer metadata signature' },
+    { alg: ES256, kid: `${issuerDid}#unknown`, error: 'Issuer metadata signing key not found' },
+  ])('checks the $alg issuer metadata signature with $kid', async ({ alg, kid, error }) => {
+    const { issuance, publicKeyJwk } = await resolveSignedMetadata(alg, kid);
+    const otherKey = await generateKeyPair(alg);
+    httpTesting.expectOne(registryUrl).flush({
+      state: {
+        id: issuerDid,
+        verificationMethod: [
+          { id: `${issuerDid}#other`, publicKeyJwk: await exportJWK(otherKey.publicKey) },
+          { id: signingKid, publicKeyJwk },
+        ],
+      },
+    });
+    await vi.waitFor(() => expect(issuance.issuerMetadataSignature()?.valid).toBe(!error));
+    expect(issuance.issuerMetadataSignature()?.error).toBe(error);
+    issuance.onClear();
+    expect(issuance.issuerMetadataSignature()).toBeUndefined();
+  });
+
+  it.each([
+    { alg: ES256, kid: undefined, error: 'Missing or invalid issuer metadata kid' },
+    { alg: ED25519, kid: `${signingKid}#extra`, error: 'Missing or invalid issuer metadata kid' },
+    { alg: 'ES384', kid: signingKid, error: 'Unsupported issuer metadata signing algorithm' },
+  ])('reports $alg with invalid header ($kid) without a registry lookup', async ({ alg, kid, error }) => {
+    const { issuance } = await resolveSignedMetadata(alg, kid);
+    expect(issuance.issuerMetadataSignature()?.error).toBe(error);
+    issuance.onClear();
+  });
+
+  it('shows a red signature error if the registry returns a different DID', async () => {
+    const { fixture, issuance, publicKeyJwk } = await resolveSignedMetadata(ES256, signingKid);
+    httpTesting.expectOne(registryUrl).flush({
+      state: { id: 'did:example:other', verificationMethod: [{ id: signingKid, publicKeyJwk }] },
+    });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const panel = fixture.nativeElement.querySelector('[panelTitle="Resolving issuer metadata"]');
+    expect(panel.querySelector('.error-message-panel')?.textContent).toContain('does not match the resolved DID');
+    issuance.onClear();
+  });
+
+  it('reports an unavailable metadata signing key without failing metadata decoding', async () => {
+    const { issuance } = await resolveSignedMetadata(ED25519, signingKid);
+    httpTesting.expectOne(registryUrl).flush('', { status: 404, statusText: 'Not Found' });
+    expect(issuance.issuerMetadataSignature()?.error).toContain('Could not resolve');
+    expect(issuance.issuerMetadataError()).toBeUndefined();
+    issuance.onClear();
   });
 
   it.each([
@@ -66,6 +143,7 @@ describe('Credential issuance DPoP settings', () => {
       credential_endpoint: credentialUrl,
       nonce_endpoint: nonceUrl,
     });
+    expect(issuance.issuerMetadataSignature()).toBeUndefined();
     httpTesting.expectOne(`${issuer}/.well-known/openid-configuration`).flush({ token_endpoint: tokenUrl });
     httpTesting.expectOne(nonceUrl).flush({ c_nonce: 'initial-holder-nonce' });
 
