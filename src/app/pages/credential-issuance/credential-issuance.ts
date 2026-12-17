@@ -8,7 +8,7 @@ import {
 } from "@angular/core";
 import { Credential } from "@app/components/credential-input/credential-input.component";
 import { FormsModule } from "@angular/forms";
-import { compactVerify, decodeJwt } from "jose";
+import { compactVerify, decodeJwt, decodeProtectedHeader } from "jose";
 import {
   EMPTY, Observable, Subject, catchError, exhaustMap, from, of,
   switchMap, take, takeUntil, tap, throwError,
@@ -63,6 +63,11 @@ import {
 import { TrustStatementVerifierService } from "@app/services/trust-statement-verifier.service";
 import { StatusService } from "@app/services/status-service";
 import { DidResponse } from "@app/models/did-response";
+
+interface MetadataSignature {
+  valid: boolean;
+  error?: string;
+}
 
 @Component({
   selector: "app-credential-issuance",
@@ -131,7 +136,7 @@ export class CredentialIssuance {
   > = signal(undefined);
   issuerMetadata: WritableSignal<OpenIdMetadataResponse | undefined> =
     signal(undefined);
-  issuerMetadataSignature = signal<{ valid: boolean; error?: string } | undefined>(undefined);
+  issuerMetadataSignature = signal<MetadataSignature | undefined>(undefined);
   issuerMetadataError = signal<Record<string, any> | string | undefined>(
     undefined,
   );
@@ -241,6 +246,7 @@ export class CredentialIssuance {
   > = signal(undefined);
   openIdConfiguration: WritableSignal<OpenIdConfigResponse | undefined> =
     signal(undefined);
+  openIdConfigurationSignature = signal<MetadataSignature | undefined>(undefined);
   openIdConfigurationError = signal<Record<string, any> | string | undefined>(
     undefined,
   );
@@ -331,7 +337,7 @@ export class CredentialIssuance {
             : issuerMetadataResponse;
           this.issuerMetadata.set(issuerMetadata);
           if (typeof issuerMetadataResponse === "string") {
-            this.checkIssuerMetadataSignature(issuerMetadataResponse);
+            this.checkMetadataSignature(issuerMetadataResponse, "issuer metadata");
           }
           this.credentialConfigurationsSupported.set(
             issuerMetadata.credential_configurations_supported,
@@ -398,11 +404,12 @@ export class CredentialIssuance {
         }),
         tap((openIdConfigurationResponse: OpenIdConfigResponse | string) => {
           this.openIdConfigurationResponse.set(openIdConfigurationResponse);
-          const openIdConfiguration: OpenIdMetadataResponse =
-            this.cryptoService.decodeIfJwt<OpenIdMetadataResponse>(
-              openIdConfigurationResponse,
-            );
-          this.openIdConfiguration.set(openIdConfiguration);
+          if (typeof openIdConfigurationResponse === "string") {
+            this.openIdConfiguration.set(decodeJwt<OpenIdConfigResponse>(openIdConfigurationResponse));
+            this.checkMetadataSignature(openIdConfigurationResponse, "OpenID configuration");
+          } else {
+            this.openIdConfiguration.set(openIdConfigurationResponse);
+          }
         }),
         catchError((error) => {
           this.openIdConfigurationError.set(this.errorFormatter.format(error));
@@ -716,45 +723,54 @@ export class CredentialIssuance {
       });
   }
 
-  private checkIssuerMetadataSignature(jwt: string): void {
-    const header = this.issuerMetadataResponseJwtHeader();
-    const kid = header?.["kid"];
-    const alg = header?.["alg"];
+  private checkMetadataSignature(jwt: string, source: "issuer metadata" | "OpenID configuration"): void {
+    const signature = source === "issuer metadata"
+      ? this.issuerMetadataSignature
+      : this.openIdConfigurationSignature;
+    let header;
+    try {
+      header = decodeProtectedHeader(jwt);
+    } catch {
+      signature.set({ valid: false, error: `Invalid ${source} JWT header` });
+      return;
+    }
+    const { kid, alg } = header;
     const [did, fragment, extra] = typeof kid === "string" ? kid.split("#") : [];
     const [host, ...path] = (did ?? "").split(":").slice(3);
     if (!fragment || extra !== undefined || !/^did:(webvh|tdw):[^:]+:/.test(did)
       || !host || !/^[a-z0-9.-]+(%3A\d+)?$/i.test(host)) {
-      this.issuerMetadataSignature.set({ valid: false, error: "Missing or invalid issuer metadata kid" });
+      signature.set({ valid: false, error: `Missing or invalid ${source} kid` });
       return;
     }
     if (alg !== ES256 && alg !== ED25519) {
-      this.issuerMetadataSignature.set({ valid: false, error: "Unsupported issuer metadata signing algorithm" });
+      signature.set({ valid: false, error: `Unsupported ${source} signing algorithm` });
       return;
     }
 
     // The diagnostic runs independently so registry availability never delays issuance.
+    const title = source === "issuer metadata" ? "Issuer metadata" : source;
     const url = `https://${host.replace(/%3A/i, ":")}/${path.join("/") || ".well-known"}/did.jsonl`;
     this.oidvciService.fetchRegistryEntry(url).pipe(
       switchMap(async (entry) => {
         const document = this.registryService.getDidDocument(entry);
         if (document.id !== did) {
-          return { valid: false, error: "Issuer metadata kid does not match the resolved DID" };
+          return { valid: false, error: `${title} kid does not match the resolved DID` };
         }
         const key = document.verificationMethod?.find((method) => method.id === kid)?.publicKeyJwk;
         if (!key) {
-          return { valid: false, error: "Issuer metadata signing key not found" };
+          return { valid: false, error: `${title} signing key not found` };
         }
         try {
           await compactVerify(jwt, key);
           return { valid: true };
         } catch {
-          return { valid: false, error: "Invalid issuer metadata signature" };
+          return { valid: false, error: `Invalid ${source} signature` };
         }
       }),
-      catchError(() => of({ valid: false, error: "Could not resolve the issuer metadata signing key" })),
+      catchError(() => of({ valid: false, error: `Could not resolve the ${source} signing key` })),
       takeUntil(this.resetFlow),
       takeUntilDestroyed(this.destroyRef),
-    ).subscribe((result) => this.issuerMetadataSignature.set(result));
+    ).subscribe((result) => signature.set(result));
   }
 
   public submitTransactionCode(): void {
@@ -778,6 +794,7 @@ export class CredentialIssuance {
     this.credentialConfigurationsSupported.set(undefined);
     this.openIdConfigurationResponse.set(undefined);
     this.openIdConfiguration.set(undefined);
+    this.openIdConfigurationSignature.set(undefined);
     this.openIdConfigurationError.set(undefined);
     this.credentialResponse.set(undefined);
     this.credential.set(undefined);

@@ -16,6 +16,7 @@ describe('Credential issuance', () => {
   const issuer = 'https://issuer.example';
   const issuerDid = 'did:webvh:test:registry.example:issuer';
   const signingKid = `${issuerDid}#signing`;
+  const configurationKid = `${issuerDid}#configuration`;
   const registryUrl = 'https://registry.example/issuer/did.jsonl';
   const nonceUrl = `${issuer}/nonce`;
   const tokenUrl = `${issuer}/token`;
@@ -52,7 +53,9 @@ describe('Credential issuance', () => {
   async function resolveSignedMetadata(alg: string, kid?: string) {
     vi.stubGlobal('Uint8Array', new TextEncoder().encode('').constructor);
     const signer = await generateKeyPair(alg);
-    const jwt = await new SignJWT({ credential_issuer: issuer, sub: issuer, iss: 'https://other.example' })
+    const jwt = await new SignJWT({
+      credential_issuer: issuer, sub: issuer, iss: 'https://other.example', nonce_endpoint: nonceUrl,
+    })
       .setProtectedHeader({ typ: 'openidvci-issuer-metadata+jwt', alg, kid })
       .setIssuedAt()
       .sign(signer.privateKey);
@@ -63,8 +66,8 @@ describe('Credential issuance', () => {
     expect(metadata.request.headers.get('Accept')).toBe('application/jwt');
     metadata.flush(jwt);
     // Issuance must continue even while the signature check is pending.
-    httpTesting.expectOne(`${issuer}/.well-known/openid-configuration`);
-    return { fixture, issuance, publicKeyJwk: await exportJWK(signer.publicKey) };
+    const configuration = httpTesting.expectOne(`${issuer}/.well-known/openid-configuration`);
+    return { fixture, issuance, configuration, publicKeyJwk: await exportJWK(signer.publicKey) };
   }
 
   it.each([
@@ -121,6 +124,61 @@ describe('Credential issuance', () => {
   });
 
   it.each([
+    { alg: ES256, kid: configurationKid, error: undefined },
+    { alg: ED25519, kid: configurationKid, error: undefined },
+    { alg: ES256, kid: signingKid, error: 'Invalid OpenID configuration signature' },
+    { alg: ED25519, kid: `${issuerDid}#unknown`, error: 'OpenID configuration signing key not found' },
+  ])('checks the $alg OpenID configuration with its own $kid', async ({ alg, kid, error }) => {
+    const { fixture, issuance, configuration, publicKeyJwk } = await resolveSignedMetadata(ES256, signingKid);
+    const issuerRegistry = httpTesting.expectOne(registryUrl);
+    const signer = await generateKeyPair(alg);
+    const jwt = await new SignJWT({ issuer, token_endpoint: tokenUrl })
+      .setProtectedHeader({ alg, kid })
+      .sign(signer.privateKey);
+    expect(configuration.request.headers.get('Accept')).toBe('application/jwt');
+    configuration.flush(jwt);
+    httpTesting.expectOne(nonceUrl);
+
+    const state = {
+      id: issuerDid,
+      verificationMethod: [
+        { id: signingKid, publicKeyJwk },
+        { id: configurationKid, publicKeyJwk: await exportJWK(signer.publicKey) },
+      ],
+    };
+    // Complete the two checks in reverse order to catch shared or overwritten results.
+    httpTesting.expectOne(registryUrl).flush({ state });
+    await vi.waitFor(() => expect(issuance.openIdConfigurationSignature()?.valid).toBe(!error));
+    expect(issuance.issuerMetadataSignature()).toBeUndefined();
+    issuerRegistry.flush({ state });
+    await vi.waitFor(() => expect(issuance.issuerMetadataSignature()?.valid).toBe(true));
+    expect(issuance.openIdConfigurationSignature()?.error).toBe(error);
+    fixture.detectChanges();
+    const panel = fixture.nativeElement.querySelector('[panelTitle="Resolving OpenID configuration"]');
+    expect(panel.querySelector('.error-message-panel')?.textContent).toBe(error);
+    issuance.onClear();
+    expect(issuance.openIdConfigurationSignature()).toBeUndefined();
+  });
+
+  it('continues to check OpenID configuration when issuer metadata has no kid', async () => {
+    const { issuance, configuration } = await resolveSignedMetadata(ES256);
+    const signer = await generateKeyPair(ED25519);
+    configuration.flush(await new SignJWT({ issuer, token_endpoint: tokenUrl })
+      .setProtectedHeader({ alg: ED25519, kid: configurationKid })
+      .sign(signer.privateKey));
+    httpTesting.expectOne(nonceUrl);
+    httpTesting.expectOne(registryUrl).flush({
+      state: {
+        id: issuerDid,
+        verificationMethod: [{ id: configurationKid, publicKeyJwk: await exportJWK(signer.publicKey) }],
+      },
+    });
+    await vi.waitFor(() => expect(issuance.openIdConfigurationSignature()?.valid).toBe(true));
+    expect(issuance.issuerMetadataSignature()?.valid).toBe(false);
+    issuance.onClear();
+  });
+
+  it.each([
     { useDPoP: undefined, expected: true },
     { useDPoP: false, expected: false },
   ])('honors the stored DPoP setting $useDPoP for the entire issuance', async ({ useDPoP, expected }) => {
@@ -145,6 +203,7 @@ describe('Credential issuance', () => {
     });
     expect(issuance.issuerMetadataSignature()).toBeUndefined();
     httpTesting.expectOne(`${issuer}/.well-known/openid-configuration`).flush({ token_endpoint: tokenUrl });
+    expect(issuance.openIdConfigurationSignature()).toBeUndefined();
     httpTesting.expectOne(nonceUrl).flush({ c_nonce: 'initial-holder-nonce' });
 
     if (expected) {
