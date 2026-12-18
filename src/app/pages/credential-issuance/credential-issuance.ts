@@ -8,8 +8,9 @@ import {
 } from "@angular/core";
 import { Credential } from "@app/components/credential-input/credential-input.component";
 import { FormsModule } from "@angular/forms";
+import { compactVerify, decodeJwt, decodeProtectedHeader } from "jose";
 import {
-  EMPTY, Observable, Subject, catchError, exhaustMap, from, of,
+  EMPTY, Observable, Subject, catchError, exhaustMap, from, map, merge, of, shareReplay,
   switchMap, take, takeUntil, tap, throwError,
 } from "rxjs";
 import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
@@ -44,9 +45,9 @@ import {
 import { DataViewerComponent } from "@app/components/data-viewer/data-viewer.component";
 import { OIDVCIService } from "@app/services/oidvci-service";
 import { CredentialOffer } from "@app/models/credential-offer";
-import { CryptoService } from "@app/services/crypto-service";
+import { CryptoService, ED25519, ES256, isSigningAlgorithmList } from "@app/services/crypto-service";
 import { ErrorFormatterService } from "@app/services/error-formatter-service";
-import { WalletService } from "@app/services/wallet-service";
+import { checkProofAlgorithm, WalletService } from "@app/services/wallet-service";
 import { ApiService } from "@app/services/api-service";
 import { RegistryService } from "@app/services/registryService";
 import {
@@ -62,6 +63,14 @@ import {
 import { TrustStatementVerifierService } from "@app/services/trust-statement-verifier.service";
 import { StatusService } from "@app/services/status-service";
 import { DidResponse } from "@app/models/did-response";
+
+interface SignatureResult {
+  valid: boolean;
+  error?: string;
+  alg?: string;
+}
+
+type DidEntry = RegistryEntry[] | DidResponse;
 
 @Component({
   selector: "app-credential-issuance",
@@ -130,6 +139,7 @@ export class CredentialIssuance {
   > = signal(undefined);
   issuerMetadata: WritableSignal<OpenIdMetadataResponse | undefined> =
     signal(undefined);
+  issuerMetadataSignature = signal<SignatureResult | undefined>(undefined);
   issuerMetadataError = signal<Record<string, any> | string | undefined>(
     undefined,
   );
@@ -216,10 +226,10 @@ export class CredentialIssuance {
 
   public issuerMetadataKidMatchesSub = computed(() => {
     const header = this.issuerMetadataResponseJwtHeader();
-    const kid = header?.["kid"] as string;
+    const kid = header?.["kid"];
     const sub = this.trustStatements()?.idTSDecoded?.sub;
 
-    if (!kid || !sub) {
+    if (typeof kid !== "string" || !sub) {
       return false;
     }
     const iss = kid.split("#")[0]; // Extract the part before the '#' character
@@ -230,6 +240,9 @@ export class CredentialIssuance {
   credentialConfigurationsSupported: WritableSignal<
     Record<string, CredentialConfiguration> | undefined
   > = signal(undefined);
+  readonly isSigningAlgorithmList = isSigningAlgorithmList;
+  readonly supportsWalletProof = (algorithms: unknown) => checkProofAlgorithm(algorithms, ES256).valid;
+  readonly proofAlgorithmChecks = signal<SignatureResult[]>([]);
 
   idTS: WritableSignal<Record<string, CredentialConfiguration> | undefined> =
     signal(undefined);
@@ -239,6 +252,7 @@ export class CredentialIssuance {
   > = signal(undefined);
   openIdConfiguration: WritableSignal<OpenIdConfigResponse | undefined> =
     signal(undefined);
+  openIdConfigurationSignature = signal<SignatureResult | undefined>(undefined);
   openIdConfigurationError = signal<Record<string, any> | string | undefined>(
     undefined,
   );
@@ -248,6 +262,33 @@ export class CredentialIssuance {
   > = signal(undefined);
   credential: WritableSignal<CredentialEndpointResponse | undefined> =
     signal(undefined);
+  credentialSignatures = signal<SignatureResult[]>([]);
+  credentialAlgorithmChecks = computed(() => {
+    const configId = this.credentialOffer()?.credential_configuration_ids[0];
+    const config = configId ? this.credentialConfigurationsSupported()?.[configId] : undefined;
+    const advertised = config?.credential_signing_alg_values_supported;
+    return this.credentialSignatures().map(({ alg }) => {
+      if (!alg) return undefined;
+      if (!config) {
+        return { valid: false, error: `Missing credential configuration ${configId}` };
+      }
+      if (advertised === undefined) return undefined;
+      if (!this.isSigningAlgorithmList(advertised)) {
+        return { valid: false, error: "credential_signing_alg_values_supported must be a non-empty list of strings" };
+      }
+      return advertised.includes(alg)
+        ? { valid: true }
+        : { valid: false, error: `${alg} is not in credential_signing_alg_values_supported [${advertised.join(", ")}]` };
+    });
+  });
+  credentialSignatureError = computed(() => [
+    ...this.proofAlgorithmChecks().flatMap((check, index) =>
+      check.error ? [`Proof ${index + 1} — ${check.error}`] : []),
+    ...this.credentialSignatures().flatMap((result, index) => {
+      const error = result.error ?? this.credentialAlgorithmChecks()[index]?.error;
+      return error ? [`VC ${index + 1} — ${error}`] : [];
+    }),
+  ].join("\n") || undefined);
   credentialError = signal<Record<string, any> | string | undefined>(undefined);
 
   oAuthToken: WritableSignal<OAuthToken | undefined> = signal(undefined);
@@ -324,11 +365,13 @@ export class CredentialIssuance {
         }),
         tap((issuerMetadataResponse: OpenIdMetadataResponse | string) => {
           this.issuerMetadataResponse.set(issuerMetadataResponse);
-          const issuerMetadata: OpenIdMetadataResponse =
-            this.cryptoService.decodeIfJwt<OpenIdMetadataResponse>(
-              issuerMetadataResponse,
-            );
+          const issuerMetadata = typeof issuerMetadataResponse === "string"
+            ? decodeJwt<OpenIdMetadataResponse>(issuerMetadataResponse)
+            : issuerMetadataResponse;
           this.issuerMetadata.set(issuerMetadata);
+          if (typeof issuerMetadataResponse === "string") {
+            this.checkMetadataSignature(issuerMetadataResponse, "issuer metadata");
+          }
           this.credentialConfigurationsSupported.set(
             issuerMetadata.credential_configurations_supported,
           );
@@ -394,11 +437,12 @@ export class CredentialIssuance {
         }),
         tap((openIdConfigurationResponse: OpenIdConfigResponse | string) => {
           this.openIdConfigurationResponse.set(openIdConfigurationResponse);
-          const openIdConfiguration: OpenIdMetadataResponse =
-            this.cryptoService.decodeIfJwt<OpenIdMetadataResponse>(
-              openIdConfigurationResponse,
-            );
-          this.openIdConfiguration.set(openIdConfiguration);
+          if (typeof openIdConfigurationResponse === "string") {
+            this.openIdConfiguration.set(decodeJwt<OpenIdConfigResponse>(openIdConfigurationResponse));
+            this.checkMetadataSignature(openIdConfigurationResponse, "OpenID configuration");
+          } else {
+            this.openIdConfiguration.set(openIdConfigurationResponse);
+          }
         }),
         catchError((error) => {
           this.openIdConfigurationError.set(this.errorFormatter.format(error));
@@ -523,9 +567,13 @@ export class CredentialIssuance {
             this.walletService.getOptions().payloadEncryptionPreference,
           );
         }),
+        tap(() => {
+          const proofs = this.walletService.getGeneratedProofKeyPairs();
+          this.proofAlgorithmChecks.set(proofs.map(proof => proof.algorithmCheck));
+        }),
         catchError((error) => {
           console.error(error);
-          this.nonceError.set(this.errorFormatter.format(error));
+          this.credentialError.set(this.errorFormatter.format(error));
           return EMPTY;
         }),
         switchMap((payload: any) => {
@@ -566,15 +614,7 @@ export class CredentialIssuance {
           this.credentialError.set(this.errorFormatter.format(error));
           return EMPTY;
         }),
-        switchMap(() => {
-          const credential =
-            this.credential()?.credentials?.[0]?.credential ?? null;
-          if (!credential) {
-            throw new Error("Credential is missing");
-          }
-          const registryEntry = this.walletService.buildRegistryUrl(credential);
-          return this.oidvciService.fetchRegistryEntry(registryEntry);
-        }),
+        switchMap((response: CredentialEndpointResponse) => this.checkCredentialSignatures(response)),
         tap((registryEntry) => {
           this.registryEntry.set(registryEntry);
         }),
@@ -712,6 +752,95 @@ export class CredentialIssuance {
       });
   }
 
+  private checkMetadataSignature(jwt: string, source: "issuer metadata" | "OpenID configuration"): void {
+    const signature = source === "issuer metadata"
+      ? this.issuerMetadataSignature
+      : this.openIdConfigurationSignature;
+    this.verifySignature(jwt, source).pipe(
+      takeUntil(this.resetFlow),
+      takeUntilDestroyed(this.destroyRef),
+    ).subscribe((result) => signature.set(result));
+  }
+
+  private checkCredentialSignatures(response: CredentialEndpointResponse): Observable<DidEntry> {
+    if (!response.credentials?.length) {
+      throw new Error("Credential is missing");
+    }
+    const registries = new Map<string, Observable<DidEntry>>();
+    const [first, ...others] = response.credentials.map((item, index) => {
+      const jwt = typeof item?.credential === "string" ? item.credential.split("~", 1)[0] : "";
+      return this.verifySignature(jwt, "credential", registries).pipe(
+        tap(({ valid, error, alg }) => this.credentialSignatures.update((results) => {
+          const updated = results.slice();
+          updated[index] = { valid, error, alg };
+          return updated;
+        })),
+      );
+    });
+
+    // The trust and status panels only need the first VC. Other checks run independently.
+    merge(...others).pipe(
+      takeUntil(this.resetFlow),
+      takeUntilDestroyed(this.destroyRef),
+    ).subscribe();
+    return first.pipe(map(({ entry, error }) => {
+      if (!entry) throw new Error(error);
+      return entry;
+    }));
+  }
+
+  private verifySignature(
+    jwt: string,
+    source: "issuer metadata" | "OpenID configuration" | "credential",
+    registries = new Map<string, Observable<DidEntry>>(),
+  ): Observable<SignatureResult & { entry?: DidEntry }> {
+    let header;
+    try {
+      header = decodeProtectedHeader(jwt);
+    } catch {
+      return of({ valid: false, error: `Invalid ${source} JWT header` });
+    }
+    const { kid, alg } = header;
+    const [did, fragment, extra] = typeof kid === "string" ? kid.split("#") : [];
+    const [host, ...path] = (did ?? "").split(":").slice(3);
+    if (!fragment || extra !== undefined || !/^did:(webvh|tdw):[^:]+:/.test(did)
+      || !host || !/^[a-z0-9.-]+(%3A\d+)?$/i.test(host)) {
+      return of({ valid: false, error: `Missing or invalid ${source} kid` });
+    }
+    if (alg !== ES256 && alg !== ED25519) {
+      return of({ valid: false, error: `Unsupported ${source} signing algorithm` });
+    }
+
+    const title = source[0].toUpperCase() + source.slice(1);
+    let registry = registries.get(did);
+    if (!registry) {
+      const url = `https://${host.replace(/%3A/i, ":")}/${path.join("/") || ".well-known"}/did.jsonl`;
+      registry = this.oidvciService.fetchRegistryEntry(url).pipe(
+        shareReplay({ bufferSize: 1, refCount: true }),
+      );
+      registries.set(did, registry);
+    }
+    return registry.pipe(
+      switchMap(async (entry) => {
+        const document = this.registryService.getDidDocument(entry);
+        if (document.id !== did) {
+          return { valid: false, error: `${title} kid does not match the resolved DID` };
+        }
+        const key = document.verificationMethod?.find((method) => method.id === kid)?.publicKeyJwk;
+        if (!key) {
+          return { entry, valid: false, error: `${title} signing key not found` };
+        }
+        try {
+          const { protectedHeader } = await compactVerify(jwt, key);
+          return { entry, valid: true, alg: protectedHeader.alg };
+        } catch {
+          return { entry, valid: false, error: `Invalid ${source} signature` };
+        }
+      }),
+      catchError(() => of({ valid: false, error: `Could not resolve the ${source} signing key` })),
+    );
+  }
+
   public submitTransactionCode(): void {
     if (this.awaitingTransactionCode() && this.transactionCode.length > 0) {
       const code = this.transactionCode;
@@ -728,13 +857,17 @@ export class CredentialIssuance {
     this.credentialOfferError.set(undefined);
     this.issuerMetadataResponse.set(undefined);
     this.issuerMetadata.set(undefined);
+    this.issuerMetadataSignature.set(undefined);
     this.issuerMetadataError.set(undefined);
     this.credentialConfigurationsSupported.set(undefined);
+    this.proofAlgorithmChecks.set([]);
     this.openIdConfigurationResponse.set(undefined);
     this.openIdConfiguration.set(undefined);
+    this.openIdConfigurationSignature.set(undefined);
     this.openIdConfigurationError.set(undefined);
     this.credentialResponse.set(undefined);
     this.credential.set(undefined);
+    this.credentialSignatures.set([]);
     this.credentialError.set(undefined);
     this.oAuthToken.set(undefined);
     this.oAuthTokenError.set(undefined);
@@ -760,27 +893,11 @@ export class CredentialIssuance {
   }
 
   public checkIfKeyPresent = computed(() => {
-    if (!this.registryEntry()) {
-      return false;
-    }
-
-    const verificationMethods: Record<string, unknown>[] = (
-      (this.registryEntry()?.[3] as Record<string, unknown>)?.[
-        "value"
-      ] as Record<string, unknown>
-    )?.["verificationMethod"] as Record<string, unknown>[];
-
-    if (!verificationMethods || verificationMethods.length === 0) {
-      return false;
-    }
-
-    const kid = (this.decodedHeader() as JwtPayload)?.["kid"];
-
-    console.log("verificationMethods", kid, verificationMethods);
-
-    return verificationMethods.some(
-      (method) => (method as Record<string, unknown>)["id"] === kid,
-    );
+    const entry = this.registryEntry() as DidEntry | undefined;
+    const kid = this.decodedHeader()?.["kid"];
+    if (!entry || !kid) return false;
+    const document = this.registryService.getDidDocument(entry);
+    return document.verificationMethod?.some((method) => method.id === kid) ?? false;
   });
 
   private decodeBase64Url(input: string): string {

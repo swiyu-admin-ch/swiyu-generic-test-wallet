@@ -1,6 +1,6 @@
 import { inject, Injectable, signal, WritableSignal } from "@angular/core";
 import { HolderKeyService } from "./holder-key.service";
-import { CryptoService } from "./crypto-service";
+import { CryptoService, ES256, isSigningAlgorithmList } from "./crypto-service";
 import {
   JwtPayload,
   OpenIdMetadataResponse,
@@ -19,8 +19,19 @@ import { VcKeyStoreService } from "./vc-key-store.service";
 
 interface ProofKeyPair {
   proofIndex: number;
+  algorithmCheck: { alg?: string; valid: boolean; error?: string };
   privateKey: CryptoKey;
   jwk: jose.JWK;
+}
+
+export function checkProofAlgorithm(advertised: unknown, alg: string | undefined) {
+  if (!isSigningAlgorithmList(advertised)) {
+    return { alg, valid: false, error: "proof_signing_alg_values_supported must be a non-empty list of strings" };
+  }
+  if (!alg || !advertised.includes(alg)) {
+    return { alg, valid: false, error: `${alg ?? "Missing alg"} is not in proof_signing_alg_values_supported [${advertised.join(", ")}]` };
+  }
+  return { alg, valid: true };
 }
 
 @Injectable({
@@ -148,28 +159,6 @@ export class WalletService {
     return this.ephemeralPrivateKey;
   }
 
-  private getCredentialConfig(
-    metadata: OpenIdMetadataResponse,
-    configId: string,
-  ) {
-    const entries = Object.entries(
-      metadata.credential_configurations_supported ?? {},
-    );
-
-    if (!entries.length) {
-      throw new Error("No credential configurations available");
-    }
-
-    const [credentialConfigurationId, credentialConfiguration] =
-      entries.find(([id]) => id === configId) ?? entries[0];
-
-    return {
-      credentialConfigurationId: credentialConfigurationId as string,
-      credentialConfiguration:
-        credentialConfiguration as CredentialConfiguration,
-    };
-  }
-
   buildRegistryUrl(credential: string): string {
     if (!credential) {
       throw new Error("Missing credential in credential response");
@@ -257,6 +246,7 @@ export class WalletService {
     encryptionPreference = false,
   ): Promise<CreateCredentialRequest | string> {
     console.log("metadata", metadata);
+    this.generatedProofKeyPairs = [];
 
     const buildEncrypted =
       metadata.credential_request_encryption?.encryption_required ||
@@ -273,21 +263,24 @@ export class WalletService {
       throw new Error("No credentialIssuer available");
     }
 
-    const { credentialConfigurationId, credentialConfiguration } =
-      this.getCredentialConfig(metadata, configId);
+    const credentialConfiguration: CredentialConfiguration | undefined =
+      metadata.credential_configurations_supported?.[configId];
+    if (!credentialConfiguration) {
+      throw new Error(`Missing credential configuration ${configId}`);
+    }
 
-    const format = credentialConfiguration?.["format"] as string;
+    const format = credentialConfiguration.format;
 
     if (!format) {
       throw new Error("No format available");
     }
 
-    const proofAlg =
-      credentialConfiguration?.proof_types_supported?.["jwt"]
-        .proof_signing_alg_values_supported?.[0];
-
-    if (!proofAlg) {
-      throw new Error("No proof signing algorithm available");
+    const advertised = credentialConfiguration.proof_types_supported?.["jwt"]
+      ?.proof_signing_alg_values_supported;
+    // The wallet generates a P-256 holder key for each proof.
+    const check = checkProofAlgorithm(advertised, ES256);
+    if (!check.valid) {
+      throw new Error(check.error);
     }
 
     const proofs = {
@@ -295,8 +288,7 @@ export class WalletService {
       jwt: [] as string[],
     };
 
-    this.generatedProofKeyPairs = [];
-
+    const keyPairs: ProofKeyPair[] = [];
     for (let i = 0; i < numberOfProofs; i++) {
       const { publicKey, privateKey } = await crypto.subtle.generateKey(
         {
@@ -309,26 +301,27 @@ export class WalletService {
 
       const jwk = await jose.exportJWK(publicKey);
 
-      this.generatedProofKeyPairs.push({
-        proofIndex: i,
-        privateKey,
-        jwk,
-      });
-
       const jwt = await this.buildHolderBindingWithKey(
         Math.floor(Date.now() / 1000),
         credentialIssuer,
         nonce.c_nonce,
-        proofAlg,
+        ES256,
         privateKey,
         jwk,
       );
+      keyPairs.push({
+        proofIndex: i,
+        algorithmCheck: checkProofAlgorithm(advertised, jose.decodeProtectedHeader(jwt).alg),
+        privateKey,
+        jwk,
+      });
       proofs.jwt.push(jwt);
     }
+    this.generatedProofKeyPairs = keyPairs;
 
     const payload: CreateCredentialRequest = {
       format,
-      credential_configuration_id: credentialConfigurationId,
+      credential_configuration_id: configId,
       proofs,
     };
 

@@ -6,9 +6,9 @@ import {
   signal,
   WritableSignal,
 } from "@angular/core";
-import { decodeJwt, decodeProtectedHeader, JWK, JWTPayload, SignJWT } from "jose";
+import { compactVerify, decodeJwt, decodeProtectedHeader, JWK, JWTPayload, SignJWT } from "jose";
 import { FormsModule } from "@angular/forms";
-import { EMPTY, from, of, switchMap, tap, catchError } from "rxjs";
+import { EMPTY, from, of, switchMap, tap, catchError, mergeMap, toArray } from "rxjs";
 import { ValidationPanelComponent } from "@components/validation-panel/validation-panel.component";
 import { ValidationItemComponent } from "@components/validation-item/validation-item.component";
 import { MatList } from "@angular/material/list";
@@ -33,7 +33,7 @@ import {
 import { JwtPayload, RegistryEntry } from "@app/models/api-response";
 import { DataViewerComponent } from "@app/components/data-viewer/data-viewer.component";
 import { OIDVPService } from "@services/oidvp-service";
-import { CryptoService } from "@services/crypto-service";
+import { CryptoService, ED25519, ES256, isSigningAlgorithmList } from "@services/crypto-service";
 import { ErrorFormatterService } from "@services/error-formatter-service";
 import {
   StatementType,
@@ -123,6 +123,7 @@ export class CredentialVerification implements OnInit {
     | {
         parsed?: RequestObject;
         response?: RequestObject | string;
+        signature?: { valid: boolean; error?: string };
         error?: Record<string, any> | string;
       }
     | undefined
@@ -151,6 +152,45 @@ export class CredentialVerification implements OnInit {
   token: WritableSignal<
     { token?: string; error?: Record<string, any> | string } | undefined
   > = signal(undefined);
+
+  readonly presentationAlgorithmChecks = computed(() => {
+    const token = this.token()?.token;
+    const format = this.dcql()?.query?.credentials?.[0]?.format;
+    if (!token || format !== "dc+sd-jwt") return [];
+
+    const metadata = this.requestObject()?.parsed?.client_metadata?.vp_formats_supported?.[format];
+    const parts = token.split("~");
+    const signatures = [
+      { name: "SD-JWT", field: "sd-jwt_alg_values", jwt: parts[0] },
+      { name: "KB-JWT", field: "kb-jwt_alg_values", jwt: parts.at(-1)! },
+    ] as const;
+
+    return signatures.map(({ name, field, jwt }) => {
+      let alg;
+      try {
+        alg = decodeProtectedHeader(jwt).alg;
+      } catch {
+        return { text: `${name} header is valid`, valid: false, error: `Invalid ${name} header` };
+      }
+      if (typeof alg !== "string" || !alg.trim() || alg === "none") {
+        return { text: `${name} has a signing algorithm`, valid: false, error: `Missing or invalid ${name} alg` };
+      }
+      const advertised = metadata?.[field];
+      if (advertised === undefined) {
+        return { text: `${name} (${alg}) — no signing algorithms advertised`, valid: undefined };
+      }
+      const text = `${name} signing algorithm (${alg}) advertised by verifier`;
+      if (!isSigningAlgorithmList(advertised)) {
+        return { text, valid: false, error: `${field} must be a non-empty list of strings` };
+      }
+      return advertised.includes(alg)
+        ? { text, valid: true }
+        : { text, valid: false, error: `${alg} is not in ${field} [${advertised.join(", ")}]` };
+    });
+  });
+
+  readonly presentationAlgorithmError = computed(() => this.presentationAlgorithmChecks()
+    .map(check => check.error).filter(Boolean).join("\n") || undefined);
 
   verification: WritableSignal<
     | {
@@ -330,28 +370,49 @@ export class CredentialVerification implements OnInit {
           }));
         }),
         switchMap(() => {
-          const did = this.stripDidPrefix(
-            this.requestObject()?.parsed?.iss ?? "",
-          );
+          const request = this.requestObject();
+          const did = typeof request?.response === "string"
+            ? this.verifierDid()
+            : this.stripDidPrefix(request?.parsed?.iss ?? "");
+          if (!did) {
+            throw new Error("Missing verifier client_id");
+          }
           const parts = did.split(":");
           const registryEntry = `https://${decodeURIComponent(did.substring(did.indexOf(parts[3])).replace(/:/g, "/"))}/did.jsonl`;
           return this.oidvciService.fetchRegistryEntry(registryEntry);
         }),
-        tap((entry: RegistryEntry[]) => {
+        switchMap(async (entry: RegistryEntry[] | DidResponse) => {
           this.registry.update((current) => ({
             ...current,
             registryEntry: entry,
           }));
+          const request = this.requestObject();
+          if (typeof request?.response === "string") {
+            const signature = await this.verifyRequestSignature(request.response, entry);
+            if (request === this.requestObject()) {
+              this.requestObject.set({ ...request, signature });
+            }
+          }
+          return entry;
         }),
         catchError((error) => {
           this.registry.update((current) => ({
             ...current,
             registryEntryError: this.errorFormatter.format(error),
           }));
+          if (typeof this.requestObject()?.response === "string") {
+            this.requestObject.update((request) => ({
+              ...request,
+              signature: { valid: false, error: "Could not resolve the verifier signing key" },
+            }));
+          }
           return EMPTY;
         }),
         switchMap((entry: RegistryEntry[] | DidResponse) => {
-          return this.registryService.getCryptoKeysFromRegistryEntry(entry);
+          return this.registryService.getCryptoKeysFromRegistryEntry(entry).pipe(
+            mergeMap((key) => from(key).pipe(catchError(() => EMPTY))),
+            toArray(),
+          );
         }),
         switchMap((cryptoKeys: CryptoKey[]) => {
           const statements = [
@@ -485,6 +546,34 @@ export class CredentialVerification implements OnInit {
     return extractedClaims;
   }
 
+  private async verifyRequestSignature(
+    jwt: string,
+    entry: RegistryEntry[] | DidResponse,
+  ) {
+    try {
+      const { kid, alg } = decodeProtectedHeader(jwt);
+      if (typeof kid !== "string" || !kid) {
+        return { valid: false, error: "Missing request object kid" };
+      }
+      if (alg !== ES256 && alg !== ED25519) {
+        return { valid: false, error: "Unsupported request object signing algorithm" };
+      }
+      const [did, fragment, extra] = kid.split("#");
+      const document = this.registryService.getDidDocument(entry);
+      if (!fragment || extra !== undefined || did !== this.verifierDid() || did !== document.id) {
+        return { valid: false, error: "Request object kid does not match the verifier DID" };
+      }
+      const key = document.verificationMethod?.find((method) => method.id === kid)?.publicKeyJwk;
+      if (!key) {
+        return { valid: false, error: "Request object signing key not found in the verifier DID" };
+      }
+      await compactVerify(jwt, key);
+      return { valid: true };
+    } catch {
+      return { valid: false, error: "Invalid request object signature" };
+    }
+  }
+
   private validateCredential(credentialString: string): void {
     if (!credentialString?.trim()) {
       throw new Error("No credential provided");
@@ -594,7 +683,7 @@ export class CredentialVerification implements OnInit {
       nonce,
     })
       .setProtectedHeader({
-        alg: "ES256",
+        alg: ES256,
         typ: "kb+jwt",
         jwk: holderKeyPair.jwk,
       })
